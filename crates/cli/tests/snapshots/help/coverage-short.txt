@@ -21,6 +21,9 @@ Options:
       --dry-run               Print the cargo command this would run, then exit without running it. Needs neither cargo nor cargo-llvm-cov
   -p, --package <SPEC>        Workspace packages to cover; repeat to select multiple packages
       --test <NAME>           Integration test targets to cover; repeat to select multiple targets
+      --features <FEATURES>   Cargo features to enable; repeat to select multiple features
+      --no-default-features   Do not enable the package's default features
+      --min-file-lines <PCT>  Fail if any file's line coverage is below PCT percent (JSON format only)
   -h, --help                  Print help (see more with '--help')
 
 EXAMPLES:

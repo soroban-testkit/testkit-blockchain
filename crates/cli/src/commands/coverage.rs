@@ -111,6 +111,50 @@ fn validate_manifest(path: &Path) -> Result<PathBuf, CliError> {
     Ok(canonical)
 }
 
+/// Where `--format html` writes when `--output` is not given.
+const DEFAULT_HTML_DIR: &str = "target/llvm-cov/html";
+
+/// True when the run produces an HTML report (`--open` implies HTML).
+fn wants_html(args: &CoverageArgs) -> bool {
+    matches!(args.format, Format::Html) || (args.open && matches!(args.format, Format::Text))
+}
+
+/// The HTML report's entry page for the effective destination, relative to
+/// the manifest's directory when `--manifest-path` moves the child there.
+fn html_index_path(args: &CoverageArgs, manifest: Option<&Path>) -> PathBuf {
+    let dir = args
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_HTML_DIR));
+    let dir = match manifest.and_then(Path::parent) {
+        Some(root) if dir.is_relative() => root.join(dir),
+        _ => dir,
+    };
+    dir.join("index.html")
+}
+
+/// A successful HTML run must leave a browsable entry page behind.
+fn check_html_index(index: &Path) -> Result<(), CliError> {
+    if index.is_file() {
+        return Ok(());
+    }
+    Err(CliError(format!(
+        "cargo llvm-cov succeeded but the HTML report is incomplete: {} was not created",
+        index.display()
+    )))
+}
+
+/// The report destination as the child sees it: a relative path is resolved
+/// against the manifest's directory, since the child runs there. Preflight,
+/// validation and the final message all use this one location.
+fn report_destination(args: &CoverageArgs, manifest: Option<&Path>) -> Option<PathBuf> {
+    let path = report_path(args)?;
+    Some(match manifest.and_then(Path::parent) {
+        Some(root) if path.is_relative() => root.join(path),
+        _ => path,
+    })
+}
+
 fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
     args.output.clone().or_else(|| match args.format {
         Format::Lcov => Some("lcov.info".into()),
@@ -134,16 +178,7 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         .as_deref()
         .map(validate_manifest)
         .transpose()?;
-    if let Some(path) = report_path(&args) {
-        let root = manifest
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(Path::new("."));
-        let destination = if path.is_absolute() {
-            path
-        } else {
-            root.join(path)
-        };
+    if let Some(destination) = report_destination(&args, manifest.as_deref()) {
         if destination.exists() {
             return Err(CliError(format!(
                 "coverage output already exists at {}; remove it or select a different --output path",
@@ -151,14 +186,18 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
             )));
         }
     }
-    check_llvm_cov_version()?;
+    // The version preflight and the run itself share one working directory.
+    let workdir: Option<&Path> = manifest
+        .as_deref()
+        .map(|manifest| manifest.parent().unwrap_or(Path::new(".")));
+    check_llvm_cov_version(workdir)?;
     if args.open {
         ensure_opener_available()?;
     }
     out.detail(format!("running: {invocation}"));
     let mut command = invocation.command();
-    if let Some(manifest) = manifest.as_deref() {
-        command.current_dir(manifest.parent().unwrap_or(Path::new(".")));
+    if let Some(dir) = workdir {
+        command.current_dir(dir);
     }
     let output = command.output().map_err(|err| {
         CliError(format!(
@@ -180,12 +219,14 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         )));
     }
 
+    if wants_html(&args) {
+        check_html_index(&html_index_path(&args, manifest.as_deref()))?;
+    }
+
     if matches!(args.format, Format::Json) {
-        let path = args
-            .output
-            .as_deref()
-            .unwrap_or(std::path::Path::new(JSON_OUTPUT_PATH));
-        let json = std::fs::read_to_string(path).map_err(|err| {
+        let path = report_destination(&args, manifest.as_deref())
+            .unwrap_or_else(|| PathBuf::from(JSON_OUTPUT_PATH));
+        let json = std::fs::read_to_string(&path).map_err(|err| {
             CliError(format!(
                 "cargo llvm-cov succeeded but {} could not be read: {err}",
                 path.display()
@@ -504,9 +545,19 @@ fn validate_version(output: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn check_llvm_cov_version() -> Result<(), CliError> {
-    let output = Command::new("cargo")
-        .args(["llvm-cov", "--version"])
+/// The `cargo llvm-cov --version` probe, run in `dir` when given so it
+/// resolves the same project toolchain as the coverage run.
+fn version_command(dir: Option<&Path>) -> Command {
+    let mut command = Command::new("cargo");
+    command.args(["llvm-cov", "--version"]);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    command
+}
+
+fn check_llvm_cov_version(dir: Option<&Path>) -> Result<(), CliError> {
+    let output = version_command(dir)
         .output()
         .map_err(|err| {
             CliError(format!(
@@ -521,6 +572,29 @@ fn check_llvm_cov_version() -> Result<(), CliError> {
     validate_version(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// True when `path` is a regular file the current user may execute. On
+/// non-Unix platforms any regular file counts.
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// True when an executable named `opener` exists in a `PATH`-style list.
+fn opener_in_path(path: Option<&std::ffi::OsStr>, opener: &str) -> bool {
+    path.is_some_and(|path| {
+        std::env::split_paths(path).any(|directory| is_executable_file(&directory.join(opener)))
+    })
+}
+
 /// Check for the platform's browser opener before running coverage, so that
 /// a missing opener produces a concrete diagnostic instead of a cryptic
 /// non-zero exit status from cargo-llvm-cov. Does not contact the network.
@@ -532,10 +606,7 @@ fn ensure_opener_available() -> Result<(), CliError> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let opener = "xdg-open";
 
-    let available = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|directory| directory.join(opener).is_file()))
-        .unwrap_or(false);
-    if !available {
+    if !opener_in_path(std::env::var_os("PATH").as_deref(), opener) {
         return Err(CliError(format!(
             "--open needs {opener} in PATH on this platform; install the opener or omit --open and open target/llvm-cov/html/index.html manually"
         )));
@@ -906,5 +977,94 @@ mod tests {
             no_color.to_string(),
             "CARGO_TERM_COLOR=never NO_COLOR=1 cargo llvm-cov test --color never --quiet"
         );
+    }
+
+    #[test]
+    fn report_destination_resolves_against_the_manifest_directory() {
+        let manifest = Some(Path::new("/proj/Cargo.toml"));
+        let json = args(Format::Json, None, false);
+        assert_eq!(
+            report_destination(&json, manifest),
+            Some(PathBuf::from("/proj/coverage.json"))
+        );
+        assert_eq!(
+            report_destination(&json, None),
+            Some(PathBuf::from("coverage.json"))
+        );
+
+        let mut nested = args(Format::Json, None, false);
+        nested.output = Some("out/c.json".into());
+        assert_eq!(
+            report_destination(&nested, manifest),
+            Some(PathBuf::from("/proj/out/c.json"))
+        );
+
+        nested.output = Some("/abs/c.json".into());
+        assert_eq!(
+            report_destination(&nested, manifest),
+            Some(PathBuf::from("/abs/c.json"))
+        );
+        assert_eq!(
+            report_destination(&args(Format::Text, None, false), manifest),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_opener_does_not_count_as_available() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("testkit-opener-{}", std::process::id()));
+        let plain = base.join("plain");
+        let exec = base.join("exec");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&exec).unwrap();
+        std::fs::write(plain.join("xdg-open"), "").unwrap();
+        std::fs::write(exec.join("xdg-open"), "").unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(plain.join("xdg-open"), mode(0o644)).unwrap();
+        std::fs::set_permissions(exec.join("xdg-open"), mode(0o755)).unwrap();
+
+        let only_plain = std::env::join_paths([&plain]).unwrap();
+        assert!(!opener_in_path(Some(only_plain.as_os_str()), "xdg-open"));
+        let both = std::env::join_paths([&plain, &exec]).unwrap();
+        assert!(opener_in_path(Some(both.as_os_str()), "xdg-open"));
+        assert!(!opener_in_path(None, "xdg-open"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn html_index_is_checked_at_the_effective_destination() {
+        let base = std::env::temp_dir().join(format!("testkit-html-{}", std::process::id()));
+        let empty_dir = base.join("empty");
+        let custom = base.join("custom");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("index.html"), "<html></html>").unwrap();
+
+        let mut request = args(Format::Html, None, false);
+        request.output = Some(empty_dir);
+        let missing = html_index_path(&request, None);
+        let err = check_html_index(&missing).expect_err("directory without an index");
+        assert!(err.0.contains("index.html"), "{err}");
+
+        request.output = Some(custom);
+        assert!(check_html_index(&html_index_path(&request, None)).is_ok());
+        assert!(wants_html(&request));
+        assert!(wants_html(&args(Format::Text, None, true)));
+        assert!(!wants_html(&args(Format::Lcov, None, false)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn version_preflight_runs_in_the_requested_directory() {
+        let external = version_command(Some(Path::new("/external/project")));
+        assert_eq!(
+            external.get_current_dir(),
+            Some(Path::new("/external/project"))
+        );
+        assert_eq!(version_command(None).get_current_dir(), None);
+        let args: Vec<_> = external.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["llvm-cov", "--version"]);
     }
 }

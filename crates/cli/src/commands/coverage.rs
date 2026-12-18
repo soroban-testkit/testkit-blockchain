@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 
 use clap::{Args, ValueEnum};
 
@@ -111,6 +111,23 @@ fn validate_manifest(path: &Path) -> Result<PathBuf, CliError> {
     Ok(canonical)
 }
 
+/// Where `--format html` writes when `--output` is not given.
+const DEFAULT_HTML_DIR: &str = "target/llvm-cov/html";
+
+/// The HTML report's entry page for the effective destination, relative to
+/// the manifest's directory when `--manifest-path` moves the child there.
+fn html_index_path(args: &CoverageArgs, manifest: Option<&Path>) -> PathBuf {
+    let dir = args
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_HTML_DIR));
+    let dir = match manifest.and_then(Path::parent) {
+        Some(root) if dir.is_relative() => root.join(dir),
+        _ => dir,
+    };
+    dir.join("index.html")
+}
+
 fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
     args.output.clone().or_else(|| match args.format {
         Format::Lcov => Some("lcov.info".into()),
@@ -151,32 +168,39 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
             )));
         }
     }
+    let invocation = match manifest.as_deref() {
+        Some(manifest) => with_resolved_manifest(invocation, manifest),
+        None => invocation,
+    };
     check_llvm_cov_version()?;
+    let index = html_index_path(&args, manifest.as_deref());
     if args.open {
-        ensure_opener_available()?;
+        ensure_opener_available(&index)?;
     }
     out.detail(format!("running: {invocation}"));
     let mut command = invocation.command();
     if let Some(manifest) = manifest.as_deref() {
         command.current_dir(manifest.parent().unwrap_or(Path::new(".")));
     }
-    let output = command.output().map_err(|err| {
+    let (status, stderr) = run_bounded(command).map_err(|err| {
         CliError(format!(
             "failed to run `cargo llvm-cov` ({err}); is cargo-llvm-cov installed? \
              try `cargo install cargo-llvm-cov`"
         ))
     })?;
 
-    if !output.status.success() {
+    if !status.success() {
+        let detail = stderr.render();
         if args.open {
             return Err(CliError(format!(
-                "coverage run or HTML browser launch failed (cargo llvm-cov exited with {:?}); try without --open, then open target/llvm-cov/html/index.html manually; check your browser configuration",
-                output.status.code(),
+                "coverage run or HTML browser launch failed (cargo llvm-cov exited with {:?}); try without --open, then open {} manually; check your browser configuration{detail}",
+                status.code(),
+                index.display(),
             )));
         }
         return Err(CliError(format!(
-            "coverage run failed (cargo llvm-cov exited with {:?})",
-            output.status.code(),
+            "coverage run failed (cargo llvm-cov exited with {:?}){detail}",
+            status.code(),
         )));
     }
 
@@ -207,6 +231,94 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+/// Longest tail of the child's stderr kept for failure diagnostics.
+const RETAINED_OUTPUT_BYTES: usize = 8 * 1024;
+
+/// What survives of a child's stderr: its last [`RETAINED_OUTPUT_BYTES`].
+struct StderrTail {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl StderrTail {
+    /// Text to append to a failure message; empty when the child was silent.
+    fn render(&self) -> String {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let text = text.trim();
+        if text.is_empty() {
+            return String::new();
+        }
+        let note = if self.truncated {
+            format!(" (truncated to the last {RETAINED_OUTPUT_BYTES} bytes)")
+        } else {
+            String::new()
+        };
+        format!("\n--- cargo llvm-cov stderr{note} ---\n{text}")
+    }
+}
+
+/// Reads `reader` to the end, keeping only the last `limit` bytes. The flag
+/// reports whether earlier bytes were dropped.
+fn drain_tail<R: std::io::Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                kept.extend_from_slice(&chunk[..n]);
+                if kept.len() > limit {
+                    let excess = kept.len() - limit;
+                    kept.drain(..excess);
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+/// Runs `command` to completion without buffering its output in full: stdout
+/// is discarded as it arrives and only the tail of stderr is retained. Both
+/// pipes are drained concurrently so a chatty child never blocks on a full
+/// pipe.
+fn run_bounded(mut command: Command) -> std::io::Result<(ExitStatus, StderrTail)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        if let Some(mut pipe) = stdout {
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+    });
+    let stderr_thread = std::thread::spawn(move || match stderr {
+        Some(pipe) => drain_tail(pipe, RETAINED_OUTPUT_BYTES),
+        None => (Vec::new(), false),
+    });
+    let status = child.wait()?;
+    let _ = stdout_thread.join();
+    let (bytes, truncated) = stderr_thread.join().unwrap_or_default();
+    Ok((status, StderrTail { bytes, truncated }))
+}
+
+/// Replaces the forwarded `--manifest-path` value with the resolved manifest.
+/// The child runs inside the manifest's directory, where the path the user
+/// typed relative to the caller would point at the wrong place.
+fn with_resolved_manifest(mut invocation: Invocation, manifest: &Path) -> Invocation {
+    if let Some(position) = invocation.args.iter().position(|a| a == "--manifest-path") {
+        if let Some(value) = invocation.args.get_mut(position + 1) {
+            *value = manifest.to_string_lossy().into_owned();
+        }
+    }
+    invocation
 }
 
 /// Totals for one coverage metric (lines, functions or regions) from a
@@ -457,14 +569,34 @@ impl Invocation {
     }
 }
 
-/// Shell-style: `NAME=value ... cargo llvm-cov test ...`. Arguments are
-/// printed as-is; none that [`Invocation::new`] builds contain spaces.
+/// Quotes `arg` for display so argument boundaries are unambiguous: plain
+/// words print as-is; anything else (spaces, quotes, the empty string) is
+/// wrapped in single quotes with embedded `'` written as `'\''`.
+fn shell_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./=:,@%+".contains(c));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Shell-style: `NAME=value ... cargo llvm-cov test ...`, with each argument
+/// quoted by [`shell_quote`] where needed. Display only; the child receives
+/// the original arguments.
 impl std::fmt::Display for Invocation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (name, value) in &self.envs {
             write!(f, "{name}={value} ")?;
         }
-        write!(f, "{} {}", self.program, self.args.join(" "))
+        write!(f, "{}", self.program)?;
+        for arg in &self.args {
+            write!(f, " {}", shell_quote(arg))?;
+        }
+        Ok(())
     }
 }
 
@@ -524,7 +656,7 @@ fn check_llvm_cov_version() -> Result<(), CliError> {
 /// Check for the platform's browser opener before running coverage, so that
 /// a missing opener produces a concrete diagnostic instead of a cryptic
 /// non-zero exit status from cargo-llvm-cov. Does not contact the network.
-fn ensure_opener_available() -> Result<(), CliError> {
+fn ensure_opener_available(index: &Path) -> Result<(), CliError> {
     #[cfg(target_os = "windows")]
     let opener = "cmd.exe";
     #[cfg(target_os = "macos")]
@@ -537,7 +669,8 @@ fn ensure_opener_available() -> Result<(), CliError> {
         .unwrap_or(false);
     if !available {
         return Err(CliError(format!(
-            "--open needs {opener} in PATH on this platform; install the opener or omit --open and open target/llvm-cov/html/index.html manually"
+            "--open needs {opener} in PATH on this platform; install the opener or omit --open and open {} manually",
+            index.display()
         )));
     }
     Ok(())
@@ -906,5 +1039,106 @@ mod tests {
             no_color.to_string(),
             "CARGO_TERM_COLOR=never NO_COLOR=1 cargo llvm-cov test --color never --quiet"
         );
+    }
+
+    #[test]
+    fn manifest_path_is_resolved_for_the_child_directory() {
+        let mut request = args(Format::Text, None, false);
+        request.manifest_path = Some("examples/my vault/Cargo.toml".into());
+        let resolved = with_resolved_manifest(
+            Invocation::new(&request, normal()).unwrap(),
+            Path::new("/work/examples/my vault/Cargo.toml"),
+        );
+        assert!(resolved
+            .args
+            .windows(2)
+            .any(|w| w == ["--manifest-path", "/work/examples/my vault/Cargo.toml"]));
+
+        request.manifest_path = Some("/abs/Cargo.toml".into());
+        let absolute = with_resolved_manifest(
+            Invocation::new(&request, normal()).unwrap(),
+            Path::new("/abs/Cargo.toml"),
+        );
+        assert!(absolute
+            .args
+            .windows(2)
+            .any(|w| w == ["--manifest-path", "/abs/Cargo.toml"]));
+    }
+
+    #[test]
+    fn shell_quote_keeps_argument_boundaries_distinct() {
+        assert_eq!(shell_quote("--output-path"), "--output-path");
+        assert_eq!(shell_quote("build reports/a.txt"), "'build reports/a.txt'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn dry_run_display_quotes_but_the_child_gets_original_arguments() {
+        let mut request = args(Format::Text, None, false);
+        request.output = Some("build reports/a.txt".into());
+        request.test_args = vec!["two words".into(), String::new(), "it's".into()];
+        let invocation = Invocation::new(&request, normal()).unwrap();
+        assert_eq!(
+            invocation.to_string(),
+            "cargo llvm-cov test --output-path 'build reports/a.txt' -- 'two words' '' 'it'\\''s'"
+        );
+        let cmd = invocation.command();
+        let forwarded: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(forwarded, invocation.args);
+    }
+
+    #[test]
+    fn html_index_advice_follows_the_selected_destination() {
+        let default = args(Format::Html, None, true);
+        assert_eq!(
+            html_index_path(&default, None),
+            Path::new("target/llvm-cov/html/index.html")
+        );
+
+        let mut custom = args(Format::Html, None, true);
+        custom.output = Some("out/cov".into());
+        assert_eq!(
+            html_index_path(&custom, None),
+            Path::new("out/cov/index.html")
+        );
+        assert_eq!(
+            html_index_path(&custom, Some(Path::new("/work/Cargo.toml"))),
+            Path::new("/work/out/cov/index.html")
+        );
+        custom.output = Some("/abs/cov".into());
+        assert_eq!(
+            html_index_path(&custom, Some(Path::new("/work/Cargo.toml"))),
+            Path::new("/abs/cov/index.html")
+        );
+    }
+
+    #[test]
+    fn drain_tail_bounds_retained_output_and_reports_truncation() {
+        use std::io::Read as _;
+        let (kept, truncated) = drain_tail(std::io::repeat(b'x').take(1_000_000), 16);
+        assert_eq!(kept.len(), 16);
+        assert!(truncated);
+
+        let (kept, truncated) = drain_tail(&b"short"[..], 16);
+        assert_eq!(kept, b"short");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn stderr_tail_renders_a_truncation_notice_only_when_needed() {
+        let silent = StderrTail {
+            bytes: Vec::new(),
+            truncated: false,
+        };
+        assert_eq!(silent.render(), "");
+
+        let cut = StderrTail {
+            bytes: b"boom\n".to_vec(),
+            truncated: true,
+        };
+        let rendered = cut.render();
+        assert!(rendered.contains("truncated to the last"), "{rendered}");
+        assert!(rendered.ends_with("boom"), "{rendered}");
     }
 }
